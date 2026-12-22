@@ -1,0 +1,57 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: warehouse_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: warehouse
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d warehouse"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  warehouse-migrator:
+    build:
+      context: .
+      dockerfile: Dockerfile.migrator
+    container_name: warehouse_migrator
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: "postgres://postgres:postgres@postgres:5432/warehouse?sslmode=disable"
+    restart: "no"
+
+  warehouse-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    container_name: warehouse_app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      warehouse-migrator:
+        condition: service_completed_successfully
+    ports:
+      - "8083:8083"
+      - "9093:9093"
+    environment:
+      POSTGRES_DSN: "postgres://postgres:postgres@postgres:5432/warehouse?sslmode=disable"
+      CONFIG_PATH: "/app/configs/example.yaml"
+      SERVER_HTTP_BASICAUTH_ENABLED: "false"
+      # ProductService и CertificateService запущены на хосте (вне этого compose).
+      PRODUCT_SERVICE_HOST: "host.docker.internal"
+      CERTIFICATE_SERVICE_HOST: "host.docker.internal"
+    restart: always
+
+volumes:
+  postgres_data:
