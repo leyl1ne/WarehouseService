@@ -1,0 +1,842 @@
+openapi: 3.0.3
+
+info:
+  title: Warehouse Service API
+  version: 1.0.0
+  description: |
+    Сервис складов, температурных зон и FBO-приёмки партий от продавцов.
+
+    Все маршруты защищены HTTP Basic Auth на границе шлюза (как в ProductService).
+    После Basic Auth шлюз инжектит заголовки, парсимые `ExtractHeadersMiddleware`:
+
+      - X-User-ID      (UUID, required)
+      - X-User-Role    (один из SELLER, BUYER, WAREHOUSE, LOGISTICS)
+      - X-Company-ID   (UUID, optional — у админов может не быть)
+      - X-Request-ID   (string, optional — генерируется если нет)
+
+    Авторизация — на уровне сервиса через policy-паттерн, ошибки отдаются как 403.
+
+servers:
+  - url: /
+    description: API version 1
+
+tags:
+  - name: Warehouses
+    description: Справочник складов и температурных зон (lookup для продавцов и покупателей)
+  - name: Intake
+    description: FBO-заявки на приёмку партий от продавцов
+  - name: Slots
+    description: Слоты приёмки FBO
+
+security:
+  - basicAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Health check
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /warehouses:
+    get:
+      tags: [Warehouses]
+      summary: Список складов
+      description: |
+        Возвращает склады с фильтром по городу и активности. Доступен всем
+        аутентифицированным пользователям (используется при выборе склада
+        покупателем и при создании FBO-заявки продавцом).
+      operationId: listWarehouses
+      parameters:
+        - name: city
+          in: query
+          description: Фильтр по городу
+          schema:
+            type: string
+        - name: is_active
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Список складов
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WarehouseListResponse'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /warehouses/{id}:
+    parameters:
+      - $ref: '#/components/parameters/WarehouseID'
+    get:
+      tags: [Warehouses]
+      summary: Детали склада с зонами
+      description: Возвращает склад со всеми его температурными зонами и принимаемыми категориями.
+      operationId: getWarehouseById
+      responses:
+        '200':
+          description: Склад
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WarehouseDetailResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /warehouses/{id}/capacity:
+    parameters:
+      - $ref: '#/components/parameters/WarehouseID'
+    get:
+      tags: [Warehouses]
+      summary: Текущая вместимость склада
+      description: Возвращает суммарную и понайденную вместимость. Используется дашбордом аналитики.
+      operationId: getWarehouseCapacity
+      responses:
+        '200':
+          description: Вместимость
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WarehouseCapacityResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /warehouses/{id}/slots:
+    parameters:
+      - $ref: '#/components/parameters/WarehouseID'
+    get:
+      tags: [Slots]
+      summary: Слоты приёмки склада
+      description: |
+        Возвращает активные слоты приёмки на ближайшие N дней (по умолчанию 14).
+        Доступен всем аутентифицированным (продавец при создании FBO-заявки).
+      operationId: listWarehouseSlots
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: days
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 90
+            default: 14
+      responses:
+        '200':
+          description: Слоты
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlotListResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ---------------------------------------------------------------------------
+  # Управление складами — только WAREHOUSE-менеджеры и админы.
+  # ---------------------------------------------------------------------------
+  /admin/warehouses:
+    post:
+      tags: [Warehouses]
+      summary: Создать склад
+      description: |
+        Создаёт новый склад. Только пользователь с role=WAREHOUSE и company_id,
+        совпадающим с X-Company-ID (или администратор платформы).
+      operationId: createWarehouse
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWarehouseRequest'
+      responses:
+        '201':
+          description: Склад создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WarehouseResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/warehouses/{id}/zones:
+    parameters:
+      - $ref: '#/components/parameters/WarehouseID'
+    post:
+      tags: [Warehouses]
+      summary: Добавить температурную зону
+      description: Добавляет зону (frozen/chilled/ambient/hot) с вместимостью. WAREHOUSE-менеджер.
+      operationId: addWarehouseZone
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateZoneRequest'
+      responses:
+        '201':
+          description: Зона создана
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /admin/warehouses/{id}/acceptance:
+    parameters:
+      - $ref: '#/components/parameters/WarehouseID'
+    post:
+      tags: [Warehouses]
+      summary: Разрешить складу принимать категорию
+      description: |
+        Связывает зону склада с category_id (из ProductService). После этого
+        склад появится в результатах FindWarehousesForProduct для этой категории.
+      operationId: addCategoryAcceptance
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAcceptanceRequest'
+      responses:
+        '201':
+          description: Acceptance создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AcceptanceResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  # ---------------------------------------------------------------------------
+  # FBO-заявки на приёмку.
+  # ---------------------------------------------------------------------------
+  /intake-requests:
+    post:
+      tags: [Intake]
+      summary: Создать FBO-заявку
+      description: |
+        Продавец (SELLER) создаёт заявку на приёмку партии на склад. На этом
+        этапе склад ещё не выбран — сервис вернёт подходящие склады отдельным
+        запросом. Статус: created.
+      operationId: createIntakeRequest
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateIntakeRequestRequest'
+      responses:
+        '201':
+          description: Заявка создана
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntakeRequestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    get:
+      tags: [Intake]
+      summary: Список заявок
+      description: |
+       SELLER видит свои заявки (по X-Company-ID). WAREHOUSE видит заявки на
+        свои склады. Поддерживается фильтр по статусу.
+      operationId: listIntakeRequests
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [created, scheduled, received, completed, rejected]
+        - name: warehouse_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Список заявок
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntakeRequestListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /intake-requests/{id}:
+    parameters:
+      - $ref: '#/components/parameters/IntakeRequestID'
+    get:
+      tags: [Intake]
+      summary: Получить заявку по ID
+      operationId: getIntakeRequestById
+      responses:
+        '200':
+          description: Заявка с позициями
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntakeRequestDetailResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /intake-requests/{id}/find-warehouses:
+    parameters:
+      - $ref: '#/components/parameters/IntakeRequestID'
+    get:
+      tags: [Intake]
+      summary: Подобрать склады под заявку
+      description: |
+        Возвращает склады, способные принять ВСЕ позиции заявки. Под капотом
+        вызывает ProductService.GetProduct для получения storage_requirements,
+        затем ищет warehouses WHERE accepts_category AND zone.temperature_zone
+        matches AND free_capacity >= quantity.
+      operationId: findWarehousesForIntake
+      parameters:
+        - name: buyer_lat
+          in: query
+          schema: { type: number, format: float }
+        - name: buyer_lon
+          in: query
+          schema: { type: number, format: float }
+      responses:
+        '200':
+          description: Подходящие склады
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WarehouseSuggestionsResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /intake-requests/{id}/schedule:
+    parameters:
+      - $ref: '#/components/parameters/IntakeRequestID'
+    post:
+      tags: [Intake]
+      summary: Выбрать склад и слот
+      description: |
+        Продавец выбирает склад и слот. Статус: created → scheduled.
+        Публикует `warehouse.intake.scheduled` в Kafka.
+      operationId: scheduleIntake
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScheduleIntakeRequest'
+      responses:
+        '200':
+          description: Заявка запланирована
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntakeRequestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /intake-requests/{id}/confirm:
+    parameters:
+      - $ref: '#/components/parameters/IntakeRequestID'
+    post:
+      tags: [Intake]
+      summary: Подтвердить приёмку партии (FBO receive)
+      description: |
+        WAREHOUSE-оператор подтверждает фактическое получение партии. Передаёт
+        фактические количества по каждой позиции. Сервис:
+          1. Вызывает CertificateService.VerifyCertificate (gRPC) для каждого
+             certificate_id в позициях.
+          2. Если все валидны — обновляет quantities, помечает zone.used_capacity,
+             статус → completed, публикует `warehouse.intake.completed`.
+             ProductService (Kafka consumer) создаст product_batches.
+          3. Если хотя бы один невалиден — статус → rejected, публикует
+             `warehouse.intake.rejected` с reason=certificate_invalid.
+      operationId: confirmIntake
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmIntakeRequest'
+      responses:
+        '200':
+          description: Приёмка обработана
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntakeRequestResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /intake-requests/{id}/reject:
+    parameters:
+      - $ref: '#/components/parameters/IntakeRequestID'
+    post:
+      tags: [Intake]
+      summary: Отклонить приёмку
+      description: WAREHOUSE-оператор отклоняет приёмку (например, товар испорчен).
+      operationId: rejectIntake
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RejectIntakeRequest'
+      responses:
+        '200':
+          description: Заявка отклонена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IntakeRequestResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+
+  parameters:
+    WarehouseID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    IntakeRequestID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PageQuery:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    LimitQuery:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    BadRequest:
+      description: Некорректный запрос
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Unauthorized:
+      description: Нет аутентификации
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Forbidden:
+      description: Недостаточно прав
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    NotFound:
+      description: Не найдено
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    Conflict:
+      description: Конфликт состояния
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+    ValidationError:
+      description: Ошибка валидации
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ValidationErrorResponse' }
+    InternalError:
+      description: Внутренняя ошибка
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorResponse' }
+
+  schemas:
+    HealthResponse:
+      type: object
+      properties:
+        status:    { type: string, example: ok }
+        service:   { type: string, example: WarehouseService }
+        version:   { type: string, example: 1.0.0 }
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message: { type: string }
+          required: [message]
+      required: [error]
+
+    ValidationErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message: { type: string, example: validation failed }
+        fields:
+          type: object
+          additionalProperties: { type: string }
+      required: [error, fields]
+
+    CreateWarehouseRequest:
+      type: object
+      required: [name, address, city]
+      properties:
+        name:      { type: string, maxLength: 255 }
+        address:   { type: string, maxLength: 500 }
+        city:      { type: string, maxLength: 100 }
+        latitude:  { type: number, format: float }
+        longitude: { type: number, format: float }
+
+    WarehouseResponse:
+      type: object
+      required: [id, company_id, name, address, city, is_active, created_at]
+      properties:
+        id:          { type: string, format: uuid }
+        company_id:  { type: string, format: uuid }
+        name:        { type: string }
+        address:     { type: string }
+        city:        { type: string }
+        latitude:    { type: number, format: float, nullable: true }
+        longitude:   { type: number, format: float, nullable: true }
+        is_active:   { type: boolean }
+        created_at:  { type: string, format: date-time }
+        updated_at:  { type: string, format: date-time }
+
+    WarehouseListResponse:
+      type: object
+      required: [warehouses, total, page, limit]
+      properties:
+        warehouses:
+          type: array
+          items: { $ref: '#/components/schemas/WarehouseResponse' }
+        total: { type: integer }
+        page:  { type: integer }
+        limit: { type: integer }
+
+    ZoneResponse:
+      type: object
+      required: [id, warehouse_id, temperature_zone, temperature_min, temperature_max, total_capacity, used_capacity, free_capacity, is_active]
+      properties:
+        id:               { type: string, format: uuid }
+        warehouse_id:     { type: string, format: uuid }
+        temperature_zone: { type: string, enum: [frozen, chilled, ambient, hot] }
+        temperature_min:  { type: number, format: float }
+        temperature_max:  { type: number, format: float }
+        humidity_min:     { type: number, format: float, nullable: true }
+        humidity_max:     { type: number, format: float, nullable: true }
+        total_capacity:   { type: number, format: float }
+        used_capacity:    { type: number, format: float }
+        free_capacity:    { type: number, format: float }
+        is_active:        { type: boolean }
+
+    CreateZoneRequest:
+      type: object
+      required: [temperature_zone, temperature_min, temperature_max, total_capacity]
+      properties:
+        temperature_zone: { type: string, enum: [frozen, chilled, ambient, hot] }
+        temperature_min:  { type: number, format: float }
+        temperature_max:  { type: number, format: float }
+        humidity_min:     { type: number, format: float }
+        humidity_max:     { type: number, format: float }
+        total_capacity:   { type: number, format: float, exclusiveMinimum: 0 }
+
+    WarehouseDetailResponse:
+      type: object
+      required: [warehouse, zones, acceptance]
+      properties:
+        warehouse: { $ref: '#/components/schemas/WarehouseResponse' }
+        zones:
+          type: array
+          items: { $ref: '#/components/schemas/ZoneResponse' }
+        acceptance:
+          type: array
+          items: { $ref: '#/components/schemas/AcceptanceResponse' }
+
+    WarehouseCapacityResponse:
+      type: object
+      required: [warehouse_id, total_capacity, used_capacity, free_capacity, zones]
+      properties:
+        warehouse_id:    { type: string, format: uuid }
+        total_capacity:  { type: number, format: float }
+        used_capacity:   { type: number, format: float }
+        free_capacity:   { type: number, format: float }
+        zones:
+          type: array
+          items:
+            type: object
+            properties:
+              zone_id:          { type: string, format: uuid }
+              temperature_zone: { type: string }
+              total:            { type: number, format: float }
+              used:             { type: number, format: float }
+              free:             { type: number, format: float }
+
+    CreateAcceptanceRequest:
+      type: object
+      required: [zone_id, category_id, temperature_zone]
+      properties:
+        zone_id:          { type: string, format: uuid }
+        category_id:      { type: string, format: uuid }
+        temperature_zone: { type: string, enum: [frozen, chilled, ambient, hot] }
+
+    AcceptanceResponse:
+      type: object
+      required: [id, warehouse_id, zone_id, category_id, temperature_zone, created_at]
+      properties:
+        id:               { type: string, format: uuid }
+        warehouse_id:     { type: string, format: uuid }
+        zone_id:          { type: string, format: uuid }
+        category_id:      { type: string, format: uuid }
+        temperature_zone: { type: string }
+        created_at:       { type: string, format: date-time }
+
+    SlotResponse:
+      type: object
+      required: [id, warehouse_id, start_time, end_time, max_capacity, booked_capacity, is_active]
+      properties:
+        id:              { type: string, format: uuid }
+        warehouse_id:    { type: string, format: uuid }
+        zone_id:         { type: string, format: uuid, nullable: true }
+        start_time:      { type: string, format: date-time }
+        end_time:        { type: string, format: date-time }
+        max_capacity:    { type: number, format: float }
+        booked_capacity: { type: number, format: float }
+        is_active:       { type: boolean }
+
+    SlotListResponse:
+      type: object
+      required: [slots]
+      properties:
+        slots:
+          type: array
+          items: { $ref: '#/components/schemas/SlotResponse' }
+
+    # ----- Intake -----
+    CreateIntakeItem:
+      type: object
+      required: [product_id, expected_quantity, temperature_zone]
+      properties:
+        product_id:       { type: string, format: uuid }
+        certificate_id:   { type: string, format: uuid, nullable: true }
+        expected_quantity: { type: number, format: float, exclusiveMinimum: 0 }
+        batch_number:     { type: string, nullable: true }
+        production_date:  { type: string, format: date, nullable: true }
+        expiration_date:  { type: string, format: date, nullable: true }
+        temperature_zone: { type: string, enum: [frozen, chilled, ambient, hot] }
+
+    CreateIntakeRequestRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/CreateIntakeItem' }
+
+    IntakeItemResponse:
+      type: object
+      required: [id, product_id, expected_quantity, temperature_zone]
+      properties:
+        id:                 { type: string, format: uuid }
+        product_id:         { type: string, format: uuid }
+        certificate_id:     { type: string, format: uuid, nullable: true }
+        expected_quantity:  { type: number, format: float }
+        received_quantity:  { type: number, format: float, nullable: true }
+        batch_number:       { type: string, nullable: true }
+        production_date:    { type: string, format: date, nullable: true }
+        expiration_date:    { type: string, format: date, nullable: true }
+        temperature_zone:   { type: string }
+
+    IntakeRequestResponse:
+      type: object
+      required: [id, seller_company_id, status, created_at]
+      properties:
+        id:                 { type: string, format: uuid }
+        seller_company_id:  { type: string, format: uuid }
+        warehouse_id:       { type: string, format: uuid, nullable: true }
+        zone_id:            { type: string, format: uuid, nullable: true }
+        slot_id:            { type: string, format: uuid, nullable: true }
+        status:             { type: string, enum: [created, scheduled, received, completed, rejected] }
+        rejection_reason:   { type: string, nullable: true }
+        created_at:         { type: string, format: date-time }
+        scheduled_at:       { type: string, format: date-time, nullable: true }
+        received_at:        { type: string, format: date-time, nullable: true }
+        completed_at:       { type: string, format: date-time, nullable: true }
+
+    IntakeRequestDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/IntakeRequestResponse'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/IntakeItemResponse' }
+
+    IntakeRequestListResponse:
+      type: object
+      required: [requests, total, page, limit]
+      properties:
+        requests:
+          type: array
+          items: { $ref: '#/components/schemas/IntakeRequestResponse' }
+        total: { type: integer }
+        page:  { type: integer }
+        limit: { type: integer }
+
+    WarehouseSuggestion:
+      type: object
+      required: [warehouse_id, name, address, city, temperature_zone, free_capacity, distance_km]
+      properties:
+        warehouse_id:      { type: string, format: uuid }
+        warehouse_company_id: { type: string, format: uuid }
+        name:              { type: string }
+        address:           { type: string }
+        city:              { type: string }
+        zone_id:           { type: string, format: uuid }
+        temperature_zone:  { type: string }
+        free_capacity:     { type: number, format: float }
+        distance_km:       { type: number, format: float, nullable: true }
+
+    WarehouseSuggestionsResponse:
+      type: object
+      required: [suggestions]
+      properties:
+        suggestions:
+          type: array
+          items: { $ref: '#/components/schemas/WarehouseSuggestion' }
+
+    ScheduleIntakeRequest:
+      type: object
+      required: [warehouse_id, slot_id]
+      properties:
+        warehouse_id: { type: string, format: uuid }
+        slot_id:      { type: string, format: uuid }
+        zone_id:      { type: string, format: uuid }
+
+    ConfirmIntakeItem:
+      type: object
+      required: [item_id, received_quantity]
+      properties:
+        item_id:           { type: string, format: uuid }
+        received_quantity: { type: number, format: float, exclusiveMinimum: 0 }
+        certificate_id:    { type: string, format: uuid, nullable: true }
+
+    ConfirmIntakeRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/ConfirmIntakeItem' }
+
+    RejectIntakeRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason:  { type: string, maxLength: 1000 }
+        details: { type: string, nullable: true }

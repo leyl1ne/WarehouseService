@@ -1,0 +1,132 @@
+syntax = "proto3";
+
+package marketplace.warehouse.v1;
+
+option go_package = "github.com/marketplace/warehouse/proto/v1;warehousev1";
+
+// ============================================================================
+// WarehouseService gRPC контракт.
+// Вызывается OrderService, ProductService (опционально), внутренними
+// обработчиками WarehouseService. См. grpc_contracts.md.
+// ============================================================================
+
+service WarehouseService {
+  // Подобрать склады под один товар. Используется:
+  //   - OrderService при checkout для расчёта fulfilment-плана;
+  //   - WarehouseService REST /intake-requests/{id}/find-warehouses.
+  rpc FindWarehousesForProduct(FindWarehousesForProductRequest)
+      returns (FindWarehousesForProductResponse);
+
+  // Подобрать набор складов для выполнения всего заказа.
+  // Возвращает план [{ warehouse_id, items }] и флаг consolidatable.
+  rpc FindWarehousesForOrder(FindWarehousesForOrderRequest)
+      returns (FindWarehousesForOrderResponse);
+
+  // Текущая вместимость склада (суммарная и по зонам).
+  rpc GetWarehouseCapacity(GetWarehouseCapacityRequest)
+      returns (GetWarehouseCapacityResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Сообщения температурных зон.
+// ---------------------------------------------------------------------------
+enum TemperatureZone {
+  TEMPERATURE_ZONE_UNSPECIFIED = 0;
+  TEMPERATURE_ZONE_FROZEN = 1;     // < -18°C
+  TEMPERATURE_ZONE_CHILLED = 2;    // 0..+7°C
+  TEMPERATURE_ZONE_AMBIENT = 3;    // +15..+25°C
+  TEMPERATURE_ZONE_HOT = 4;        // > +25°C
+}
+
+// ---------------------------------------------------------------------------
+// FindWarehousesForProduct
+// ---------------------------------------------------------------------------
+message FindWarehousesForProductRequest {
+  string request_id = 1;            // для идемпотентности
+  string product_id = 2;            // UUID
+  double quantity = 3;              // сколько нужно разместить
+  TemperatureZone required_zone = 4;// берётся из ProductService.storage_requirements
+  optional double buyer_lat = 5;    // для расчёта distance_km
+  optional double buyer_lon = 6;
+}
+
+message WarehouseSuggestion {
+  string warehouse_id = 1;
+  string warehouse_company_id = 2;
+  string name = 3;
+  string address = 4;
+  string city = 5;
+  string zone_id = 6;
+  TemperatureZone temperature_zone = 7;
+  double free_capacity = 8;
+  optional double distance_km = 9;  // null если координаты не переданы
+}
+
+message FindWarehousesForProductResponse {
+  repeated WarehouseSuggestion suggestions = 1;
+}
+
+// ---------------------------------------------------------------------------
+// FindWarehousesForOrder
+// ---------------------------------------------------------------------------
+message OrderItem {
+  string product_id = 1;
+  double quantity = 2;
+  TemperatureZone required_zone = 3;
+}
+
+message FindWarehousesForOrderRequest {
+  string request_id = 1;
+  repeated OrderItem items = 2;
+  optional double buyer_lat = 3;
+  optional double buyer_lon = 4;
+}
+
+message FulfillmentItem {
+  string product_id = 1;
+  double quantity = 2;
+}
+
+message FulfillmentPlanEntry {
+  string warehouse_id = 1;
+  string warehouse_company_id = 2;
+  TemperatureZone zone = 3;
+  repeated FulfillmentItem items = 4;
+}
+
+message FindWarehousesForOrderResponse {
+  // true — весь заказ можно скомплектовать с одного склада одной зоной.
+  bool consolidatable = 1;
+  repeated FulfillmentPlanEntry plan = 2;
+  // Если какие-то позиции невозможно разместить, они здесь.
+  repeated UnfulfillableItem unfulfillable = 3;
+}
+
+message UnfulfillableItem {
+  string product_id = 1;
+  double requested_quantity = 2;
+  string reason = 3;               // "no_capacity" | "no_warehouse_accepts_category" | ...
+}
+
+// ---------------------------------------------------------------------------
+// GetWarehouseCapacity
+// ---------------------------------------------------------------------------
+message GetWarehouseCapacityRequest {
+  string warehouse_id = 1;
+}
+
+message ZoneCapacity {
+  string zone_id = 1;
+  TemperatureZone temperature_zone = 2;
+  double total = 3;
+  double used = 4;
+  double free = 5;
+}
+
+message GetWarehouseCapacityResponse {
+  string warehouse_id = 1;
+  double total_capacity = 2;
+  double used_capacity = 3;
+  double free_capacity = 4;
+  repeated ZoneCapacity zones = 5;
+}
